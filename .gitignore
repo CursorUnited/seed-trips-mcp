@@ -11,6 +11,8 @@ __pycache__/
 htmlcov/
 .coverage
 .coverage.*
+*.db
+*.sqlite*
 
 # Node / general build artifacts
 node_modules/
