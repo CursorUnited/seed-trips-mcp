@@ -1,8 +1,27 @@
+# Python / uv / tooling
+.venv/
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+.pyright/
+htmlcov/
+.coverage
+.coverage.*
+
+# Node / general build artifacts
 node_modules/
 dist/
+build/
 coverage/
+
+# Environment & OS
 .env
 .env.*
 !.env.example
 *.log
 .DS_Store
+Thumbs.db
