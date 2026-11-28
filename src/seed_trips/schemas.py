@@ -116,3 +116,19 @@ class LedgerResult(BaseModel):
 class ResetDemoResult(BaseModel):
     trip_code: str
     spoken_line: str
+
+
+class SearchOptionView(BaseModel):
+    rank: int
+    item_code: str
+    title: str
+    total_rupees: int
+    fits_budget: bool
+    nights: int = 1
+    reason: str
+
+
+class SearchResult(BaseModel):
+    options: list[SearchOptionView]
+    inventory_notice: str
+    spoken_line: str

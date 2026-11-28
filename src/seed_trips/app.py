@@ -32,8 +32,14 @@ from seed_trips.schemas import (
     LedgerResult,
     PartyMemberInput,
     ResetDemoResult,
+    SearchResult,
     TripSummaryResult,
     UpdateTripResult,
+)
+from seed_trips.search_service import (
+    search_flights_op,
+    search_ground_op,
+    search_stays_op,
 )
 from seed_trips.trip_service import (
     confirm_quote_op,
@@ -207,6 +213,9 @@ def create_mcp_server(
         trip_code: str,
         item_codes: list[str],
         ctx: Context[AppState],
+        nights: int = 1,
+        check_in: str | None = None,
+        check_out: str | None = None,
     ) -> Annotated[CallToolResult, HoldItemResult]:
         """Place a 15-minute price hold on one or more items without charging money."""
         state = ctx.request_context.lifespan_context
@@ -215,7 +224,13 @@ def create_mcp_server(
         async def _run() -> CallToolResult:
             async with open_uow(state.sessions) as session:
                 return await hold_item_op(
-                    session, trip_code=trip_code, item_codes=item_codes, now=now
+                    session,
+                    trip_code=trip_code,
+                    item_codes=item_codes,
+                    nights=nights,
+                    check_in=check_in,
+                    check_out=check_out,
+                    now=now,
                 )
 
         return await run_logged(
@@ -307,6 +322,118 @@ def create_mcp_server(
 
         return await run_logged(
             tool_name="reset_demo_data", trip_code=trip_code, now_iso=now.isoformat(), fn=_run
+        )
+
+    @mcp.tool(
+        title="Search flights",
+        annotations=ToolAnnotations(read_only_hint=True, open_world_hint=False),
+    )
+    async def search_flights(
+        origin: str,
+        destination: str,
+        travel_date: str,
+        ctx: Context[AppState],
+        trip_code: str | None = None,
+        fare_class: Literal["Saver", "Flexi", "Refundable"] | None = None,
+    ) -> Annotated[CallToolResult, SearchResult]:
+        """Search up to 3 ranked flights with server-computed trade-off reasons."""
+        state = ctx.request_context.lifespan_context
+        now = state.clock()
+
+        async def _run() -> CallToolResult:
+            async with open_uow(state.sessions) as session:
+                return await search_flights_op(
+                    session,
+                    origin=origin,
+                    destination=destination,
+                    travel_date=travel_date,
+                    trip_code=trip_code,
+                    fare_class=fare_class,
+                    now=now,
+                )
+
+        return await run_logged(
+            tool_name="search_flights", trip_code=trip_code, now_iso=now.isoformat(), fn=_run
+        )
+
+    @mcp.tool(
+        title="Search stays",
+        annotations=ToolAnnotations(read_only_hint=True, open_world_hint=False),
+    )
+    async def search_stays(
+        city: str,
+        check_in: str,
+        check_out: str,
+        ctx: Context[AppState],
+        trip_code: str | None = None,
+    ) -> Annotated[CallToolResult, SearchResult]:
+        """Search up to 3 ranked stays for the trip dates with server-computed reasons."""
+        state = ctx.request_context.lifespan_context
+        now = state.clock()
+
+        async def _run() -> CallToolResult:
+            async with open_uow(state.sessions) as session:
+                return await search_stays_op(
+                    session,
+                    city=city,
+                    check_in=check_in,
+                    check_out=check_out,
+                    trip_code=trip_code,
+                    now=now,
+                )
+
+        return await run_logged(
+            tool_name="search_stays", trip_code=trip_code, now_iso=now.isoformat(), fn=_run
+        )
+
+    @mcp.tool(
+        title="Search activities",
+        annotations=ToolAnnotations(read_only_hint=True, open_world_hint=False),
+    )
+    async def search_activities(
+        city: str,
+        travel_date: str,
+        ctx: Context[AppState],
+        trip_code: str | None = None,
+    ) -> Annotated[CallToolResult, SearchResult]:
+        """Search up to 3 ranked activities in a city with server-computed reasons."""
+        del travel_date
+        state = ctx.request_context.lifespan_context
+        now = state.clock()
+
+        async def _run() -> CallToolResult:
+            async with open_uow(state.sessions) as session:
+                return await search_ground_op(
+                    session, kind="activity", city=city, trip_code=trip_code, now=now
+                )
+
+        return await run_logged(
+            tool_name="search_activities", trip_code=trip_code, now_iso=now.isoformat(), fn=_run
+        )
+
+    @mcp.tool(
+        title="Search cabs",
+        annotations=ToolAnnotations(read_only_hint=True, open_world_hint=False),
+    )
+    async def search_cabs(
+        city: str,
+        travel_date: str,
+        ctx: Context[AppState],
+        trip_code: str | None = None,
+    ) -> Annotated[CallToolResult, SearchResult]:
+        """Search up to 3 airport-to-stay cab options in a city."""
+        del travel_date
+        state = ctx.request_context.lifespan_context
+        now = state.clock()
+
+        async def _run() -> CallToolResult:
+            async with open_uow(state.sessions) as session:
+                return await search_ground_op(
+                    session, kind="cab", city=city, trip_code=trip_code, now=now
+                )
+
+        return await run_logged(
+            tool_name="search_cabs", trip_code=trip_code, now_iso=now.isoformat(), fn=_run
         )
 
     @mcp.custom_route("/health", methods=["GET"])

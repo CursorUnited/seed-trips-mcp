@@ -2,8 +2,9 @@
 
 from __future__ import annotations
 
+import json
 import secrets
-from datetime import datetime, timedelta
+from datetime import date, datetime, timedelta
 
 from mcp.types import CallToolResult
 from sqlalchemy import delete, func, select
@@ -94,7 +95,7 @@ def _rule_summary_for_item(item: InventoryItem) -> str:
     return "Free cancel until 2 hours before pickup, then 50 percent fee"
 
 
-def _item_quantity(item: InventoryItem, trip: Trip) -> int:
+def item_quantity(item: InventoryItem, trip: Trip) -> int:
     if item.kind == "stay":
         return (trip.adults + 1) // 2
     if item.kind == "cab":
@@ -102,7 +103,7 @@ def _item_quantity(item: InventoryItem, trip: Trip) -> int:
     return trip.adults + trip.children_count
 
 
-async def _available_capacity(
+async def available_capacity(
     session: AsyncSession, item: InventoryItem, now: datetime
 ) -> int:
     held_qty = (
@@ -352,6 +353,9 @@ async def hold_item_op(
     *,
     trip_code: str,
     item_codes: list[str],
+    nights: int,
+    check_in: str | None,
+    check_out: str | None,
     now: datetime,
 ) -> CallToolResult:
     trip = await lock_trip(session, trip_code)
@@ -382,15 +386,27 @@ async def hold_item_op(
         ).scalar_one_or_none()
         if item is None:
             return tool_refusal(f"No item found with code {code}.")
-        qty = _item_quantity(item, trip)
-        avail = await _available_capacity(session, item, now)
+        qty = item_quantity(item, trip)
+        avail = await available_capacity(session, item, now)
         if avail < qty:
             return tool_refusal(
                 f"Sorry, {item.title} does not have enough capacity left for your party."
             )
         items.append(item)
 
-    combined_total_paise = sum(item.total_paise * _item_quantity(item, trip) for item in items)
+    stay_nights = nights
+    if check_in and check_out:
+        try:
+            diff_days = (date.fromisoformat(check_out) - date.fromisoformat(check_in)).days
+            stay_nights = max(1, diff_days)
+        except ValueError:
+            return tool_refusal("Check-in and check-out dates must be YYYY-MM-DD.")
+
+    def _effective_units(item: InventoryItem) -> int:
+        qty = item_quantity(item, trip)
+        return qty * stay_nights if item.kind == "stay" else qty
+
+    combined_total_paise = sum(item.total_paise * _effective_units(item) for item in items)
     if ledger.net_spend_paise + combined_total_paise > trip.budget_paise:
         shortfall = ledger.net_spend_paise + combined_total_paise - trip.budget_paise
         return tool_refusal(
@@ -406,14 +422,26 @@ async def hold_item_op(
 
     created_views: list[HoldView] = []
     for idx, item in enumerate(items, start=1):
-        qty = _item_quantity(item, trip)
+        qty = item_quantity(item, trip)
+        units = _effective_units(item)
         hold_code = f"HLD-{int(existing_count) + idx}"
-        base_sum = (item.base_paise + item.fuel_paise) * qty
-        tax_sum = (item.gst_paise + item.airport_charges_paise) * qty
-        conv_sum = item.convenience_fee_paise * qty
+        base_sum = (item.base_paise + item.fuel_paise) * units
+        tax_sum = (item.gst_paise + item.airport_charges_paise) * units
+        conv_sum = item.convenience_fee_paise * units
         total_sum = base_sum + tax_sum + conv_sum
         expires_at = now + timedelta(minutes=HOLD_TTL_MINUTES)
         rule = _rule_summary_for_item(item)
+        default_date = (
+            trip.departure_date
+            if item.kind != "flight" and trip.departure_date
+            else item.travel_date
+        )
+        start_d = check_in or default_date
+        end_d = check_out or (
+            (date.fromisoformat(start_d) + timedelta(days=stay_nights)).isoformat()
+            if item.kind == "stay" and start_d != "any"
+            else start_d
+        )
 
         hold = Hold(
             hold_code=hold_code,
@@ -428,6 +456,9 @@ async def hold_item_op(
             net_delta_paise=total_sum,
             summary_text=item.title,
             rule_summary=rule,
+            payload_json=json.dumps(
+                {"start_date": start_d, "end_date": end_d, "nights": stay_nights}
+            ),
             status="pending",
             expires_at=expires_at,
             created_at=now,
@@ -467,10 +498,13 @@ async def _confirm_booking_hold(
             select(InventoryItem).where(InventoryItem.id == hold.item_id).with_for_update()
         )
     ).scalar_one()
-    avail = await _available_capacity(session, item, now)
+    avail = await available_capacity(session, item, now)
     if avail + hold.quantity < hold.quantity:
         raise ValidationError(f"Sorry, {item.title} just sold out before confirmation.")
 
+    meta = json.loads(hold.payload_json or "{}")
+    start_date = str(meta.get("start_date") or item.travel_date)
+    end_date = str(meta.get("end_date") or item.travel_date)
     booking_code = f"BK-{booking_seq}"
     booking = Booking(
         booking_code=booking_code,
@@ -479,14 +513,15 @@ async def _confirm_booking_hold(
         kind=item.kind,
         title=item.title,
         fare_class=item.fare_class,
-        start_date=item.travel_date,
-        end_date=item.travel_date,
+        start_date=start_date,
+        end_date=end_date,
         quantity=hold.quantity,
         base_paise=hold.base_paise,
         taxes_and_fees_paise=hold.taxes_and_fees_paise,
         convenience_fee_paise=hold.convenience_fee_paise,
         total_paid_paise=hold.net_delta_paise,
         status="active",
+        meta_json=hold.payload_json or "{}",
         created_at=now,
     )
     session.add(booking)
