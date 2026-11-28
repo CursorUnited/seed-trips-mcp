@@ -15,7 +15,7 @@ from pydantic import BaseModel
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
 from starlette.applications import Starlette
 from starlette.requests import Request
-from starlette.responses import JSONResponse, Response
+from starlette.responses import HTMLResponse, JSONResponse, Response
 
 from seed_trips.change_service import cancel_booking_op, change_booking_op
 from seed_trips.db import (
@@ -25,6 +25,7 @@ from seed_trips.db import (
     init_db,
     open_uow,
 )
+from seed_trips.ledger_page import render_ledger_page
 from seed_trips.responses import run_logged
 from seed_trips.schemas import (
     ConfirmQuoteResult,
@@ -85,15 +86,19 @@ def create_mcp_server(
 ) -> MCPServer:
     """Create and configure the stateless MCP server instance."""
     resolved_clock = clock or default_ist_clock
+    state_holder: dict[str, AppState] = {}
 
     @asynccontextmanager
     async def lifespan(server: MCPServer) -> AsyncGenerator[AppState]:
         del server
         engine, sessions = create_engine_and_sessions(database_url)
         await init_db(engine)
+        app_state = AppState(engine=engine, sessions=sessions, clock=resolved_clock)
+        state_holder["state"] = app_state
         try:
-            yield AppState(engine=engine, sessions=sessions, clock=resolved_clock)
+            yield app_state
         finally:
+            state_holder.clear()
             await engine.dispose()
 
     mcp = MCPServer(
@@ -509,12 +514,26 @@ def create_mcp_server(
         del request
         return JSONResponse({"status": "ok"})
 
+    @mcp.custom_route("/ledger/{trip_code}", methods=["GET"])
+    async def ledger_page(request: Request) -> Response:
+        trip_code = request.path_params["trip_code"]
+        app_state = state_holder.get("state")
+        if app_state is None:
+            return HTMLResponse("Server starting", status_code=503)
+        async with open_uow(app_state.sessions) as session:
+            status_code, html_body = await render_ledger_page(session, trip_code)
+        return HTMLResponse(html_body, status_code=status_code)
+
     return mcp
 
 
-def create_app() -> Starlette:
+def create_app(
+    *,
+    database_url: str | None = None,
+    clock: ClockFn | None = None,
+) -> Starlette:
     """Build the Streamable HTTP Starlette ASGI application."""
-    mcp = create_mcp_server()
+    mcp = create_mcp_server(database_url=database_url, clock=clock)
     return mcp.streamable_http_app(
         stateless_http=True,
         json_response=True,
