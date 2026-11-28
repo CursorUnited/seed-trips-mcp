@@ -620,11 +620,19 @@ async def confirm_quote_op(
 
     confirmed_views: list[BookingView] = []
     try:
+        from seed_trips.change_service import apply_cancel_quote, apply_change_quote
+
         for idx, hold in enumerate(targets, start=1):
-            bk = await _confirm_booking_hold(
-                session, trip, hold, int(existing_bk_count) + idx, now
-            )
-            confirmed_views.append(_booking_to_view(bk))
+            if hold.quote_kind == "change":
+                bk_view = await apply_change_quote(session, trip, hold, now)
+            elif hold.quote_kind == "cancel":
+                bk_view = await apply_cancel_quote(session, trip, hold, now)
+            else:
+                bk = await _confirm_booking_hold(
+                    session, trip, hold, int(existing_bk_count) + idx, now
+                )
+                bk_view = _booking_to_view(bk)
+            confirmed_views.append(bk_view)
     except ValidationError as exc:
         return tool_refusal(str(exc))
 

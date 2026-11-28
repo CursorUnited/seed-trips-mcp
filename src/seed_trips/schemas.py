@@ -132,3 +132,14 @@ class SearchResult(BaseModel):
     options: list[SearchOptionView]
     inventory_notice: str
     spoken_line: str
+
+
+class QuoteResult(BaseModel):
+    trip_code: str
+    hold_code: str
+    quote_kind: str
+    target_booking_code: str
+    penalty_rupees: int
+    net_delta_rupees: int
+    affected_bookings: list[str]
+    spoken_line: str

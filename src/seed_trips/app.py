@@ -17,6 +17,7 @@ from starlette.applications import Starlette
 from starlette.requests import Request
 from starlette.responses import JSONResponse, Response
 
+from seed_trips.change_service import cancel_booking_op, change_booking_op
 from seed_trips.db import (
     ClockFn,
     create_engine_and_sessions,
@@ -31,6 +32,7 @@ from seed_trips.schemas import (
     HoldItemResult,
     LedgerResult,
     PartyMemberInput,
+    QuoteResult,
     ResetDemoResult,
     SearchResult,
     TripSummaryResult,
@@ -434,6 +436,72 @@ def create_mcp_server(
 
         return await run_logged(
             tool_name="search_cabs", trip_code=trip_code, now_iso=now.isoformat(), fn=_run
+        )
+
+    @mcp.tool(
+        title="Change booking",
+        annotations=ToolAnnotations(
+            read_only_hint=False, destructive_hint=True, open_world_hint=False
+        ),
+    )
+    async def change_booking(
+        trip_code: str,
+        ctx: Context[AppState],
+        booking_code: str | None = None,
+        category: Literal["flight", "stay", "activity", "cab"] | None = None,
+        shift_days: int | None = None,
+        checkout_delta_days: int | None = None,
+        new_item_code: str | None = None,
+    ) -> Annotated[CallToolResult, QuoteResult]:
+        """Quote a booking change (with dependent re-pricing) waiting for confirmation."""
+        state = ctx.request_context.lifespan_context
+        now = state.clock()
+
+        async def _run() -> CallToolResult:
+            async with open_uow(state.sessions) as session:
+                return await change_booking_op(
+                    session,
+                    trip_code=trip_code,
+                    booking_code=booking_code,
+                    category=category,
+                    shift_days=shift_days,
+                    checkout_delta_days=checkout_delta_days,
+                    new_item_code=new_item_code,
+                    now=now,
+                )
+
+        return await run_logged(
+            tool_name="change_booking", trip_code=trip_code, now_iso=now.isoformat(), fn=_run
+        )
+
+    @mcp.tool(
+        title="Cancel booking",
+        annotations=ToolAnnotations(
+            read_only_hint=False, destructive_hint=True, open_world_hint=False
+        ),
+    )
+    async def cancel_booking(
+        trip_code: str,
+        ctx: Context[AppState],
+        booking_code: str | None = None,
+        category: Literal["flight", "stay", "activity", "cab"] | None = None,
+    ) -> Annotated[CallToolResult, QuoteResult]:
+        """Quote a booking cancellation with exact fee and refund, waiting for confirmation."""
+        state = ctx.request_context.lifespan_context
+        now = state.clock()
+
+        async def _run() -> CallToolResult:
+            async with open_uow(state.sessions) as session:
+                return await cancel_booking_op(
+                    session,
+                    trip_code=trip_code,
+                    booking_code=booking_code,
+                    category=category,
+                    now=now,
+                )
+
+        return await run_logged(
+            tool_name="cancel_booking", trip_code=trip_code, now_iso=now.isoformat(), fn=_run
         )
 
     @mcp.custom_route("/health", methods=["GET"])
