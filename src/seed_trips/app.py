@@ -180,13 +180,14 @@ def create_mcp_server(
         contact_mobile: str | None = None,
         contact_email: str | None = None,
         party_members: list[PartyMemberInput] | None = None,
+        budget_rupees: int | None = None,
         raise_budget_to_rupees: int | None = None,
         priority: Literal["best_value", "cheapest", "comfort"] | None = None,
         preferred_time: Literal["morning", "afternoon", "evening", "any"] | None = None,
         nonstop_only: bool | None = None,
         min_hotel_stars: int | None = None,
     ) -> Annotated[CallToolResult, UpdateTripResult]:
-        """Save contact details, party members, preferences, or an explicit budget raise."""
+        """Save contact details, party members, preferences, or update the trip budget."""
         state = ctx.request_context.lifespan_context
         now = state.clock()
 
@@ -198,6 +199,7 @@ def create_mcp_server(
                     contact_mobile=contact_mobile,
                     contact_email=contact_email,
                     party_members=party_members,
+                    budget_rupees=budget_rupees,
                     raise_budget_to_rupees=raise_budget_to_rupees,
                     priority=priority,
                     preferred_time=preferred_time,

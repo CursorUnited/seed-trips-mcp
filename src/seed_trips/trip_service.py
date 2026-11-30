@@ -261,6 +261,7 @@ async def update_trip_op(
     nonstop_only: bool | None,
     min_hotel_stars: int | None,
     now: datetime,
+    budget_rupees: int | None = None,
 ) -> CallToolResult:
     trip = await lock_trip(session, trip_code)
     if trip is None:
@@ -313,14 +314,32 @@ async def update_trip_op(
     except ValidationError as exc:
         return tool_refusal(str(exc))
 
-    if raise_budget_to_rupees is not None:
-        new_paise = raise_budget_to_rupees * 100
-        if new_paise <= trip.budget_paise:
+    if (
+        budget_rupees is not None
+        and raise_budget_to_rupees is not None
+        and budget_rupees != raise_budget_to_rupees
+    ):
+        return tool_refusal("Pass either budget_rupees or raise_budget_to_rupees, not both.")
+
+    target_budget_rupees = (
+        budget_rupees if budget_rupees is not None else raise_budget_to_rupees
+    )
+    if target_budget_rupees is not None:
+        if target_budget_rupees <= 0:
+            return tool_refusal("Budget must be positive in whole rupees.")
+        new_paise = target_budget_rupees * 100
+        ledger = await get_ledger_summary(session, trip.id)
+        if new_paise < ledger.net_spend_paise:
             return tool_refusal(
-                f"New budget must be higher than {format_rupees_spoken(trip.budget_paise)}."
+                "New budget cannot be lower than current net spend of "
+                f"{format_rupees_spoken(ledger.net_spend_paise)}."
             )
-        trip.budget_paise = new_paise
-        updates.append(f"budget raised to {format_rupees_spoken(new_paise)}")
+        if new_paise > trip.budget_paise:
+            trip.budget_paise = new_paise
+            updates.append(f"budget raised to {format_rupees_spoken(new_paise)}")
+        elif new_paise < trip.budget_paise:
+            trip.budget_paise = new_paise
+            updates.append(f"budget lowered to {format_rupees_spoken(new_paise)}")
 
     if priority is not None:
         trip.priority = priority

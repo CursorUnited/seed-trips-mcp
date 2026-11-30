@@ -257,3 +257,76 @@ async def test_hold_expiry_over_budget_compound_atomic_and_reset_isolation(tmp_p
         assert s2_after.structured_content is not None
         assert s1_after.structured_content["net_spend_rupees"] == 0
         assert s2_after.structured_content["net_spend_rupees"] == 1000
+
+
+@pytest.mark.anyio
+async def test_update_trip_allows_lowering_above_net_spend(tmp_path: Path) -> None:
+    db_url = f"sqlite+aiosqlite:///{tmp_path / 'test.db'}"
+    clock = FakeClock(datetime(2026, 12, 1, 10, 0, tzinfo=IST))
+    server = create_mcp_server(database_url=db_url, clock=clock)
+
+    async with Client(server, raise_exceptions=True) as client:
+        await seed_demo_item_for_test(
+            db_url,
+            item_code="CAB-SEDAN",
+            kind="cab",
+            title="Airport Sedan",
+            base_paise=100_000,
+            fuel_paise=0,
+            gst_paise=0,
+            airport_charges_paise=0,
+            convenience_fee_paise=0,
+            capacity=10,
+        )
+
+        created = await client.call_tool(
+            "create_trip",
+            {"adults": 1, "budget_rupees": 17000, "origin": "MAA", "destination": "BLR"},
+        )
+        assert created.structured_content is not None
+        trip_code = str(created.structured_content["trip_code"])
+
+        # Lowering with zero spend succeeds via budget_rupees
+        lowered = await client.call_tool(
+            "update_trip", {"trip_code": trip_code, "budget_rupees": 16000}
+        )
+        assert lowered.is_error is False
+        assert lowered.structured_content is not None
+        assert lowered.structured_content["budget_rupees"] == 16000
+        assert "lowered" in _spoken(lowered).lower()
+
+        # Save contact and passenger, hold & confirm 1,000 rupee cab
+        await client.call_tool(
+            "update_trip",
+            {
+                "trip_code": trip_code,
+                "contact_mobile": "9876543210",
+                "contact_email": "a@example.com",
+                "party_members": [{"title": "Mr", "first_name": "Asha", "last_name": "Rao"}],
+            },
+        )
+        await client.call_tool("hold_item", {"trip_code": trip_code, "item_codes": ["CAB-SEDAN"]})
+        confirmed = await client.call_tool("confirm_quote", {"trip_code": trip_code})
+        assert confirmed.is_error is False
+
+        # Lowering to exactly net spend (1,000) succeeds
+        at_spend = await client.call_tool(
+            "update_trip", {"trip_code": trip_code, "budget_rupees": 1000}
+        )
+        assert at_spend.is_error is False
+        assert at_spend.structured_content is not None
+        assert at_spend.structured_content["budget_rupees"] == 1000
+
+        # Lowering below confirmed net spend (900 < 1,000) is refused
+        below_spend = await client.call_tool(
+            "update_trip", {"trip_code": trip_code, "budget_rupees": 900}
+        )
+        assert below_spend.is_error is True
+        assert "spend" in _spoken(below_spend).lower()
+
+        # Non-positive budget is refused
+        zero_budget = await client.call_tool(
+            "update_trip", {"trip_code": trip_code, "budget_rupees": 0}
+        )
+        assert zero_budget.is_error is True
+
