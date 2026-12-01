@@ -250,3 +250,186 @@ async def test_saver_rules_and_cutoff_penalties(tmp_path: Path) -> None:
         ledger = await client.call_tool("get_ledger", {"trip_code": code})
         assert ledger.structured_content is not None
         assert ledger.structured_content["is_balanced"] is True
+
+
+@pytest.mark.anyio
+async def test_partial_loss_cancellations_reconcile_every_rupee(tmp_path: Path) -> None:
+    """Adversarial check: book items, cancel with partial/total losses, verify every rupee."""
+    db_url = f"sqlite+aiosqlite:///{tmp_path / 'adversarial_cancel.db'}"
+    # 2026-12-19 12:00 IST -> inside 48h for 2026-12-20 15:00 stay
+    now = datetime(2026, 12, 19, 12, 0, tzinfo=IST)
+    clock = FakeClock(now)
+    server = create_mcp_server(database_url=db_url, clock=clock)
+
+    async with Client(server, raise_exceptions=True) as client:
+        # Saver flight (2 adults):
+        # base=3000, fuel=600, gst=180, airport=350, conv=300 -> 4430 * 2 = 8860 total
+        await seed_demo_item_for_test(
+            db_url,
+            item_code="FL-ADV-SAVER",
+            kind="flight",
+            title="Akasa Saver BOM-GOI",
+            fare_class="Saver",
+            travel_date="2026-12-20",
+            base_paise=300_000,
+            fuel_paise=60_000,
+            gst_paise=18_000,
+            airport_charges_paise=35_000,
+            convenience_fee_paise=30_000,
+            capacity=10,
+        )
+        # Stay (3 nights, 2026-12-20 -> 2026-12-23):
+        # per night: base=2000, gst=240 -> 2240/night; 3 nights = 6720 + 200 conv = 6920
+        await seed_demo_item_for_test(
+            db_url,
+            item_code="ST-ADV-STAY",
+            kind="stay",
+            title="Test Stay GOI",
+            city="GOI",
+            base_paise=200_000,
+            fuel_paise=0,
+            gst_paise=24_000,
+            airport_charges_paise=0,
+            convenience_fee_paise=20_000,
+            capacity=10,
+        )
+        # Activity on 2026-12-20 (2 adults):
+        # per pax: base=1000, gst=180, conv=50 -> 2000 base + 360 gst + 100 conv = 2460
+        await seed_demo_item_for_test(
+            db_url,
+            item_code="ACT-ADV",
+            kind="activity",
+            title="Scuba GOI",
+            city="GOI",
+            travel_date="2026-12-20",
+            base_paise=100_000,
+            fuel_paise=0,
+            gst_paise=18_000,
+            airport_charges_paise=0,
+            convenience_fee_paise=5_000,
+            capacity=10,
+        )
+        # Cab on 2026-12-20 (per unit):
+        # base=1000, gst=50, conv=50 -> 1100
+        await seed_demo_item_for_test(
+            db_url,
+            item_code="CAB-ADV",
+            kind="cab",
+            title="Sedan GOI",
+            city="GOI",
+            travel_date="2026-12-20",
+            base_paise=100_000,
+            fuel_paise=0,
+            gst_paise=5_000,
+            airport_charges_paise=0,
+            convenience_fee_paise=5_000,
+            capacity=10,
+        )
+
+        code = await _setup_trip_with_details(client, budget=25000)
+
+        # Book all 4 items: 8860 + 6920 + 2460 + 1100 = 19,340 total paid
+        booking_codes: dict[str, str] = {}
+        for item_code, extra in [
+            ("FL-ADV-SAVER", {}),
+            ("ST-ADV-STAY", {"check_in": "2026-12-20", "check_out": "2026-12-23"}),
+            ("ACT-ADV", {}),
+            ("CAB-ADV", {}),
+        ]:
+            h = await client.call_tool(
+                "hold_item", {"trip_code": code, "item_codes": [item_code], **extra}
+            )
+            assert h.is_error is False
+            c = await client.call_tool("confirm_quote", {"trip_code": code})
+            assert c.is_error is False
+            assert c.structured_content is not None
+            bk = c.structured_content["confirmed_bookings"][0]
+            booking_codes[item_code] = str(bk["booking_code"])
+
+        # 1. Cancel Saver flight -> refunds airport (700), forfeits 7,560, conv kept (600)
+        c1 = await client.call_tool(
+            "cancel_booking", {"trip_code": code, "booking_code": booking_codes["FL-ADV-SAVER"]}
+        )
+        assert c1.is_error is False
+        await client.call_tool("confirm_quote", {"trip_code": code})
+
+        # 2. Cancel Stay inside 48h -> 1 night penalty (2,240), refunds 4,480, conv kept (200)
+        c2 = await client.call_tool(
+            "cancel_booking", {"trip_code": code, "booking_code": booking_codes["ST-ADV-STAY"]}
+        )
+        assert c2.is_error is False
+        await client.call_tool("confirm_quote", {"trip_code": code})
+
+        # 3. Advance to 2026-12-20 09:00 IST (1h before 10:00 cab/activity):
+        #    - Activity inside 24h -> 100% penalty (2,360), refunds 0, conv kept (100)
+        #    - Cab inside 2h -> 50% penalty (525), refunds 525, conv kept (50)
+        clock.set_time(datetime(2026, 12, 20, 9, 0, tzinfo=IST))
+        c3 = await client.call_tool(
+            "cancel_booking", {"trip_code": code, "booking_code": booking_codes["ACT-ADV"]}
+        )
+        assert c3.is_error is False
+        await client.call_tool("confirm_quote", {"trip_code": code})
+
+        c4 = await client.call_tool(
+            "cancel_booking", {"trip_code": code, "booking_code": booking_codes["CAB-ADV"]}
+        )
+        assert c4.is_error is False
+        await client.call_tool("confirm_quote", {"trip_code": code})
+
+        # Verify every single ledger account and double-entry invariant
+        ledger = await client.call_tool("get_ledger", {"trip_code": code})
+        assert ledger.is_error is False
+        assert ledger.structured_content is not None
+        sc = ledger.structured_content
+        assert sc["is_balanced"] is True
+        total_debits = sum(
+            e["debit_rupees"] for j in sc["journals"] for e in j["entries"]
+        )
+        total_credits = sum(
+            e["credit_rupees"] for j in sc["journals"] for e in j["entries"]
+        )
+        assert total_debits == total_credits
+        for j in sc["journals"]:
+            assert sum(e["debit_rupees"] for e in j["entries"]) == sum(
+                e["credit_rupees"] for e in j["entries"]
+            )
+
+        accts = sc["accounts_rupees"]
+        # All bookings cancelled -> active_bookings and taxes_and_airport_fees must be 0
+        assert accts["active_bookings"] == 0
+        assert accts["taxes_and_airport_fees"] == 0
+        # Convenience fees never refunded: 600 + 600 (3n stay) + 100 + 50 = 1350
+        assert accts["convenience_fees"] == 1350
+        # Penalties: 7560 (Saver) + 2240 (Stay) + 2360 (Activity) + 525 (Cab) = 12,685
+        assert accts["penalty_and_forfeited_fees"] == 12685
+        # Total paid 19,740 - total refunded (700 + 4480 + 0 + 525 = 5,705) = 14,035
+        assert accts["traveller_card"] == 14035
+        assert sc["net_spend_rupees"] == 14035
+        assert sc["remaining_budget_rupees"] == 25000 - 14035
+        assert (
+            accts["active_bookings"]
+            + accts["taxes_and_airport_fees"]
+            + accts["convenience_fees"]
+            + accts["penalty_and_forfeited_fees"]
+            == sc["net_spend_rupees"]
+        )
+
+        # Lowering budget below lost+fee net spend (14,035) must be refused
+        bad_lower = await client.call_tool(
+            "update_trip", {"trip_code": code, "budget_rupees": 14034}
+        )
+        assert bad_lower.is_error is True
+
+        # Lowering budget to exact net spend (14,035) succeeds with 0 remaining
+        exact_lower = await client.call_tool(
+            "update_trip", {"trip_code": code, "budget_rupees": 14035}
+        )
+        assert exact_lower.is_error is False
+        assert exact_lower.structured_content is not None
+        assert exact_lower.structured_content["budget_rupees"] == 14035
+
+        final_ledger = await client.call_tool("get_ledger", {"trip_code": code})
+        assert final_ledger.structured_content is not None
+        assert final_ledger.structured_content["remaining_budget_rupees"] == 0
+        assert final_ledger.structured_content["is_balanced"] is True
+
