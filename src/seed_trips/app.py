@@ -56,9 +56,11 @@ from seed_trips.trip_service import (
 
 SERVER_INSTRUCTIONS = (
     "Voice-first Indian trip planner with a double-entry rupee ledger. "
-    "Always read the server's spoken_line and recommendation reasons aloud; "
-    "never invent prices, fees, or reasons. Never confirm a booking or change "
-    "before speaking the price and penalty rules and hearing an explicit yes. "
+    "Speak each tool's spoken_line and recommendation reasons directly as your "
+    "own words—never quote them as 'the server says', 'Server:', or repeat the "
+    "same summary twice. Never invent prices, fees, or reasons. Never confirm "
+    "a booking or change before speaking the price and penalty rules and "
+    "hearing an explicit yes. "
     "Simulated inventory — not affiliated with any airline or hotel."
 )
 
