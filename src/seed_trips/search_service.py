@@ -65,6 +65,10 @@ async def search_flights_op(
     dest = destination.strip().upper()
     if orig not in CITIES or dest not in CITIES:
         return tool_refusal(f"Flights cover 10 Indian cities: {', '.join(CITIES)}.")
+    try:
+        date.fromisoformat(travel_date)
+    except ValueError:
+        return tool_refusal("Travel date must be YYYY-MM-DD.")
 
     trip, remaining_paise = await _load_trip_context(session, trip_code)
     if trip_code and trip is None:
@@ -211,6 +215,10 @@ async def search_stays_op(
             score += 5000.0
         candidates.append((score, item, total))
 
+    if not candidates:
+        return tool_refusal(
+            f"No stays available in {city_code} for {rooms} {'room' if rooms == 1 else 'rooms'}."
+        )
     candidates.sort(key=lambda e: e[0])
     top = candidates[:3]
     top_price = top[0][2]
@@ -285,6 +293,8 @@ async def search_ground_op(
         total = item.total_paise * qty
         candidates.append((total, item, total))
 
+    if not candidates:
+        return tool_refusal(f"No {kind} options available in {city_code}.")
     candidates.sort(key=lambda e: e[0])
     top = candidates[:3]
     options = [

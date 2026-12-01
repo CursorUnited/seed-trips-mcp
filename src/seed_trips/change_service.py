@@ -24,7 +24,12 @@ from seed_trips.ledger import (
 from seed_trips.models import Booking, Hold, InventoryItem, Trip
 from seed_trips.responses import tool_ok, tool_refusal
 from seed_trips.schemas import BookingView, QuoteResult
-from seed_trips.validation import format_rupees_spoken, paise_to_rupees, round_half_up_rupee
+from seed_trips.validation import (
+    ValidationError,
+    format_rupees_spoken,
+    paise_to_rupees,
+    round_half_up_rupee,
+)
 
 QUOTE_TTL_MINUTES = 15
 
@@ -114,8 +119,16 @@ async def change_booking_op(
                     select(InventoryItem).where(InventoryItem.item_code == new_item_code)
                 )
             ).scalar_one_or_none()
-            if target_item is None:
+            if target_item is None or target_item.kind != "flight":
                 return tool_refusal(f"No flight found with code {new_item_code}.")
+            from seed_trips.trip_service import available_capacity
+
+            if target_item.id != booking.item_id:
+                avail = await available_capacity(session, target_item, now)
+                if avail < booking.quantity:
+                    return tool_refusal(
+                        f"Sorry, {target_item.title} does not have enough seats left."
+                    )
         else:
             if item.origin and item.destination:
                 await ensure_route_date_seeded(session, item.origin, item.destination, new_date)
@@ -159,7 +172,14 @@ async def change_booking_op(
                     ne = (
                         date.fromisoformat(dep.end_date) + timedelta(days=shift_days)
                     ).isoformat()
-                    dep_updates.append({"booking_id": dep.id, "start_date": ns, "end_date": ne})
+                    dep_updates.append(
+                        {
+                            "booking_id": dep.id,
+                            "booking_code": dep.booking_code,
+                            "start_date": ns,
+                            "end_date": ne,
+                        }
+                    )
                     dep_names.append(dep.kind)
 
         ledger = await get_ledger_summary(session, trip.id)
@@ -229,13 +249,15 @@ async def change_booking_op(
                 penalty_rupees=0,
                 net_delta_rupees=paise_to_rupees(net_delta),
                 affected_bookings=[booking.booking_code]
-                + [str(d["booking_id"]) for d in dep_updates],
+                + [str(d["booking_code"]) for d in dep_updates],
                 spoken_line=spoken,
             ),
             spoken,
         )
 
     if booking.kind == "stay":
+        if not shift_days and not checkout_delta_days:
+            return tool_refusal("Please specify shift_days or checkout_delta_days.")
         old_start = date.fromisoformat(booking.start_date)
         old_end = date.fromisoformat(booking.end_date)
         old_nights = max(1, (old_end - old_start).days)
@@ -434,6 +456,8 @@ async def apply_change_quote(
     booking = (
         await session.execute(select(Booking).where(Booking.id == booking_id).with_for_update())
     ).scalar_one()
+    if booking.status != "active":
+        raise ValidationError(f"Booking {booking.booking_code} is already cancelled.")
     new_item_id = int(payload["new_item_id"])
     new_item = (
         await session.execute(select(InventoryItem).where(InventoryItem.id == new_item_id))
@@ -441,6 +465,7 @@ async def apply_change_quote(
 
     booking.item_id = new_item.id
     booking.title = new_item.title
+    booking.fare_class = new_item.fare_class
     booking.start_date = str(payload["new_start_date"])
     booking.end_date = str(payload["new_end_date"])
     base_delta = int(payload["base_delta"])
@@ -507,8 +532,8 @@ async def apply_cancel_quote(
     booking = (
         await session.execute(select(Booking).where(Booking.id == booking_id).with_for_update())
     ).scalar_one()
-    if booking.status == "cancelled":
-        raise ValueError(f"Booking {booking.booking_code} is already cancelled.")
+    if booking.status != "active":
+        raise ValidationError(f"Booking {booking.booking_code} is already cancelled.")
 
     refund_paise = -hold.net_delta_paise
     booking.status = "cancelled"

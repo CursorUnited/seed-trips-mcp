@@ -209,6 +209,11 @@ async def create_trip_op(
         return tool_refusal("Party size must be between 1 and 6 adults.")
     if budget_rupees < 1000:
         return tool_refusal("Budget must be at least 1,000 rupees.")
+    if departure_date is not None:
+        try:
+            date.fromisoformat(departure_date)
+        except ValueError:
+            return tool_refusal("Departure date must be YYYY-MM-DD.")
 
     trip_code = await _generate_trip_code(session)
     trip = Trip(
@@ -292,6 +297,25 @@ async def update_trip_op(
                 )
                 for m in party_members
             ]
+            adult_count = sum(1 for item in normalized if item["pax_type"] == "adult")
+            if adult_count != trip.adults:
+                return tool_refusal(
+                    f"Please give details for exactly {trip.adults} "
+                    f"{'adult' if trip.adults == 1 else 'adults'} in the party."
+                )
+            for item in normalized:
+                if item["pax_type"] == "infant":
+                    idx = item["linked_adult_idx"]
+                    if (
+                        not isinstance(idx, int)
+                        or idx < 0
+                        or idx >= len(normalized)
+                        or normalized[idx]["pax_type"] != "adult"
+                    ):
+                        return tool_refusal(
+                            "Each infant must be linked to a valid adult in the party."
+                        )
+            trip.children_count = sum(1 for item in normalized if item["pax_type"] == "child")
             await session.execute(delete(PartyMember).where(PartyMember.trip_id == trip.id))
             for item in normalized:
                 session.add(
@@ -397,6 +421,7 @@ async def hold_item_op(
 
     ledger = await get_ledger_summary(session, trip.id)
     items: list[InventoryItem] = []
+    requested_by_item: dict[int, int] = {}
     for code in item_codes:
         item = (
             await session.execute(
@@ -406,20 +431,35 @@ async def hold_item_op(
         if item is None:
             return tool_refusal(f"No item found with code {code}.")
         qty = item_quantity(item, trip)
+        requested_by_item[item.id] = requested_by_item.get(item.id, 0) + qty
         avail = await available_capacity(session, item, now)
-        if avail < qty:
+        if avail < requested_by_item[item.id]:
             return tool_refusal(
                 f"Sorry, {item.title} does not have enough capacity left for your party."
             )
         items.append(item)
 
+    if nights < 1:
+        return tool_refusal("Nights must be at least 1.")
+
     stay_nights = nights
-    if check_in and check_out:
+    if check_in is not None:
         try:
-            diff_days = (date.fromisoformat(check_out) - date.fromisoformat(check_in)).days
-            stay_nights = max(1, diff_days)
+            date.fromisoformat(check_in)
         except ValueError:
-            return tool_refusal("Check-in and check-out dates must be YYYY-MM-DD.")
+            return tool_refusal("Check-in date must be YYYY-MM-DD.")
+    if check_out is not None:
+        try:
+            date.fromisoformat(check_out)
+        except ValueError:
+            return tool_refusal("Check-out date must be YYYY-MM-DD.")
+    if check_out and not check_in:
+        return tool_refusal("Check-in date is required when check-out date is given.")
+    if check_in and check_out:
+        diff_days = (date.fromisoformat(check_out) - date.fromisoformat(check_in)).days
+        if diff_days < 1:
+            return tool_refusal("Check-out must be at least one night after check-in.")
+        stay_nights = diff_days
 
     def _effective_units(item: InventoryItem) -> int:
         qty = item_quantity(item, trip)
@@ -605,7 +645,13 @@ async def confirm_quote_op(
         targets = active
     else:
         by_code = {h.hold_code: h for h in all_holds}
+        seen_codes: set[str] = set()
         for code in hold_codes:
+            if code in seen_codes:
+                return tool_refusal(
+                    f"Hold {code} was listed more than once; I will not apply it twice."
+                )
+            seen_codes.add(code)
             hold = by_code.get(code)
             if hold is None:
                 return tool_refusal(f"I could not find hold {code} on trip {trip.trip_code}.")
