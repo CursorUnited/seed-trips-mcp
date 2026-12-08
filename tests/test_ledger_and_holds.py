@@ -111,7 +111,7 @@ async def test_trip_jit_details_hold_confirm_and_ledger_reconciles(tmp_path: Pat
         )
         assert saved_pax.is_error is False
         assert saved_pax.structured_content is not None
-        assert saved_pax.structured_content["party_members"][1]["last_name"] == "Priya"
+        assert saved_pax.structured_content["party_members"][1]["last_name"] == ""
 
         # 6. Hold flight for 2 adults: (4200+800+250+350+300)*2 = 11,800 rupees
         held = await client.call_tool(

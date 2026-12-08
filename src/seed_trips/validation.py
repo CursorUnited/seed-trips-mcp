@@ -99,9 +99,7 @@ def normalize_party_member(
         raise ValidationError("First name is required for every traveller.")
 
     last = normalize_name_part(last_name, "Last name")
-    if not last:
-        last = first
-    elif len(last) == 1:
+    if len(last) == 1:
         last = f"{last}{last}"
 
     if pax_type == "infant":

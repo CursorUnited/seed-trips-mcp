@@ -412,7 +412,9 @@ async def update_trip_op(
                         ),
                     )
                 )
-            names = ", ".join(f"{n['first_name']} {n['last_name']}" for n in normalized)
+            names = ", ".join(
+                f"{n['first_name']} {n['last_name']}".strip() for n in normalized
+            )
             updates.append(f"travellers {names}")
     except ValidationError as exc:
         return tool_refusal(str(exc))
