@@ -90,5 +90,5 @@ uv run pyright
 
 - [**Live MCP Endpoint**](https://seedslimes-production.up.railway.app/mcp): Stateless Streamable HTTP endpoint (no auth required).
 - [**Health Probe**](https://seedslimes-production.up.railway.app/health): Live service health check (`{"status":"ok"}`).
-- **Ledger Audit Page**: `https://seedslimes-production.up.railway.app/trips/{trip_code}/ledger` (read-only HTML breakdown for any `trip_code`).
+- **Ledger Audit Page**: `https://seedslimes-production.up.railway.app/ledger/{trip_code}` (read-only HTML breakdown for any `trip_code`).
 - [**Model Context Protocol**](https://modelcontextprotocol.io/introduction): Learn more about MCP and its capabilities.
