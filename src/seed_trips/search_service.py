@@ -13,7 +13,12 @@ from seed_trips.ledger import get_ledger_summary
 from seed_trips.models import InventoryItem, Trip
 from seed_trips.responses import INVENTORY_NOTICE, tool_ok, tool_refusal
 from seed_trips.schemas import SearchOptionView, SearchResult
-from seed_trips.trip_service import available_capacity, item_quantity
+from seed_trips.trip_service import (
+    available_capacity,
+    item_price_breakdown,
+    item_quantity,
+    stay_rooms_needed,
+)
 from seed_trips.validation import format_rupees_spoken, paise_to_rupees
 
 
@@ -100,7 +105,7 @@ async def search_flights_op(
         avail = await available_capacity(session, item, now)
         if avail < qty:
             continue
-        total = item.total_paise * qty
+        total = item_price_breakdown(item, trip)[3]
         score = float(total) / 100.0
         if priority != "cheapest":
             if pref_time != "any" and _time_bucket(item.depart_time) == pref_time:
@@ -200,14 +205,14 @@ async def search_stays_op(
         )
     ).scalars().all()
 
-    rooms = ((trip.adults + 1) // 2) if trip else 1
+    rooms = stay_rooms_needed(trip.adults, trip.children_count) if trip else 1
     min_stars = trip.min_hotel_stars if trip else 3
     candidates: list[tuple[float, InventoryItem, int]] = []
     for item in rows:
         avail = await available_capacity(session, item, now)
         if avail < rooms:
             continue
-        total = item.total_paise * rooms * nights
+        total = item_price_breakdown(item, trip, nights=nights)[3]
         score = float(total) / 100.0
         if item.stars >= min_stars:
             score -= 3000.0
@@ -290,7 +295,7 @@ async def search_ground_op(
         avail = await available_capacity(session, item, now)
         if avail < qty:
             continue
-        total = item.total_paise * qty
+        total = item_price_breakdown(item, trip)[3]
         candidates.append((total, item, total))
 
     if not candidates:

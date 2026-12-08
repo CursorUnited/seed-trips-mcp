@@ -52,6 +52,7 @@ from seed_trips.validation import (
     normalize_mobile,
     normalize_party_member,
     paise_to_rupees,
+    validate_infant_dob,
 )
 
 SPEAKABLE_WORDS = (
@@ -95,12 +96,75 @@ def _rule_summary_for_item(item: InventoryItem) -> str:
     return "Free cancel until 2 hours before pickup, then 50 percent fee"
 
 
+def stay_rooms_needed(adults: int, children: int) -> int:
+    """Compute hotel rooms needed: 2 adults per room, up to 1 child sharing."""
+    return max((adults + 1) // 2, (adults + children + 2) // 3)
+
+
 def item_quantity(item: InventoryItem, trip: Trip) -> int:
     if item.kind == "stay":
-        return (trip.adults + 1) // 2
+        return stay_rooms_needed(trip.adults, trip.children_count)
     if item.kind == "cab":
         return 1
     return trip.adults + trip.children_count
+
+
+def item_price_breakdown(
+    item: InventoryItem,
+    trip: Trip | None,
+    *,
+    nights: int = 1,
+) -> tuple[int, int, int, int]:
+    """Return (base_paise, tax_paise, convenience_fee_paise, total_paise) for the party."""
+    if trip is None or (trip.children_count == 0 and trip.infants_count == 0):
+        qty = item_quantity(item, trip) if trip else 1
+        units = qty * nights if item.kind == "stay" else qty
+        base_sum = (item.base_paise + item.fuel_paise) * units
+        tax_sum = (item.gst_paise + item.airport_charges_paise) * units
+        conv_sum = item.convenience_fee_paise * units
+        return base_sum, tax_sum, conv_sum, base_sum + tax_sum + conv_sum
+
+    if item.kind == "flight":
+        adult_base = (item.base_paise + item.fuel_paise) * trip.adults
+        adult_tax = (item.gst_paise + item.airport_charges_paise) * trip.adults
+        adult_conv = item.convenience_fee_paise * trip.adults
+
+        child_base_unit = round(item.base_paise * 0.75) + item.fuel_paise
+        child_gst_unit = round(child_base_unit * 0.05)
+        child_base = child_base_unit * trip.children_count
+        child_tax = (child_gst_unit + item.airport_charges_paise) * trip.children_count
+        child_conv = item.convenience_fee_paise * trip.children_count
+
+        infant_base = 150_000 * trip.infants_count
+        infant_tax = 7_500 * trip.infants_count
+
+        base_sum = adult_base + child_base + infant_base
+        tax_sum = adult_tax + child_tax + infant_tax
+        conv_sum = adult_conv + child_conv
+        return base_sum, tax_sum, conv_sum, base_sum + tax_sum + conv_sum
+
+    if item.kind == "activity":
+        adult_base = (item.base_paise + item.fuel_paise) * trip.adults
+        adult_tax = (item.gst_paise + item.airport_charges_paise) * trip.adults
+        adult_conv = item.convenience_fee_paise * trip.adults
+
+        child_base_unit = round(item.base_paise * 0.5)
+        child_gst_unit = round(item.gst_paise * 0.5)
+        child_base = child_base_unit * trip.children_count
+        child_tax = child_gst_unit * trip.children_count
+        child_conv = item.convenience_fee_paise * trip.children_count
+
+        base_sum = adult_base + child_base
+        tax_sum = adult_tax + child_tax
+        conv_sum = adult_conv + child_conv
+        return base_sum, tax_sum, conv_sum, base_sum + tax_sum + conv_sum
+
+    qty = item_quantity(item, trip)
+    units = qty * nights if item.kind == "stay" else qty
+    base_sum = (item.base_paise + item.fuel_paise) * units
+    tax_sum = (item.gst_paise + item.airport_charges_paise) * units
+    conv_sum = item.convenience_fee_paise * units
+    return base_sum, tax_sum, conv_sum, base_sum + tax_sum + conv_sum
 
 
 async def available_capacity(
@@ -236,7 +300,8 @@ async def create_trip_op(
     route_hint = (
         f" Want me to search {trip.origin} to {trip.destination} flights?"
         if trip.origin and trip.destination
-        else " What would you like to search first?"
+        else " We can look at flights, stays, activities, or airport cabs — "
+        "where would you like to start?"
     )
     spoken = (
         f"Created trip {trip_code} with a {format_rupees_spoken(trip.budget_paise)} budget "
@@ -303,6 +368,12 @@ async def update_trip_op(
                     f"Please give details for exactly {trip.adults} "
                     f"{'adult' if trip.adults == 1 else 'adults'} in the party."
                 )
+            travel_ref_date = (
+                date.fromisoformat(trip.departure_date)
+                if trip.departure_date
+                else now.date()
+            )
+            seen_infant_adults: set[int] = set()
             for item in normalized:
                 if item["pax_type"] == "infant":
                     idx = item["linked_adult_idx"]
@@ -315,7 +386,15 @@ async def update_trip_op(
                         return tool_refusal(
                             "Each infant must be linked to a valid adult in the party."
                         )
+                    if idx in seen_infant_adults:
+                        return tool_refusal(
+                            "Each adult can accompany at most one lap infant."
+                        )
+                    seen_infant_adults.add(idx)
+                    if item["dob"] is not None:
+                        validate_infant_dob(str(item["dob"]), travel_ref_date)
             trip.children_count = sum(1 for item in normalized if item["pax_type"] == "child")
+            trip.infants_count = sum(1 for item in normalized if item["pax_type"] == "infant")
             await session.execute(delete(PartyMember).where(PartyMember.trip_id == trip.id))
             for item in normalized:
                 session.add(
@@ -461,11 +540,9 @@ async def hold_item_op(
             return tool_refusal("Check-out must be at least one night after check-in.")
         stay_nights = diff_days
 
-    def _effective_units(item: InventoryItem) -> int:
-        qty = item_quantity(item, trip)
-        return qty * stay_nights if item.kind == "stay" else qty
-
-    combined_total_paise = sum(item.total_paise * _effective_units(item) for item in items)
+    combined_total_paise = sum(
+        item_price_breakdown(item, trip, nights=stay_nights)[3] for item in items
+    )
     if ledger.net_spend_paise + combined_total_paise > trip.budget_paise:
         shortfall = ledger.net_spend_paise + combined_total_paise - trip.budget_paise
         return tool_refusal(
@@ -482,12 +559,10 @@ async def hold_item_op(
     created_views: list[HoldView] = []
     for idx, item in enumerate(items, start=1):
         qty = item_quantity(item, trip)
-        units = _effective_units(item)
         hold_code = f"HLD-{int(existing_count) + idx}"
-        base_sum = (item.base_paise + item.fuel_paise) * units
-        tax_sum = (item.gst_paise + item.airport_charges_paise) * units
-        conv_sum = item.convenience_fee_paise * units
-        total_sum = base_sum + tax_sum + conv_sum
+        base_sum, tax_sum, conv_sum, total_sum = item_price_breakdown(
+            item, trip, nights=stay_nights
+        )
         expires_at = now + timedelta(minutes=HOLD_TTL_MINUTES)
         rule = _rule_summary_for_item(item)
         default_date = (
@@ -709,7 +784,8 @@ async def confirm_quote_op(
     names = " and ".join(b.title for b in confirmed_views)
     spoken = (
         f"Booked {names} for {format_rupees_spoken(delta_total)}; "
-        f"{format_rupees_spoken(remaining_paise)} left in your budget. Anything else?"
+        f"{format_rupees_spoken(remaining_paise)} left in your budget. "
+        "Would you like to add flights, stays, activities, a cab, or check your trip summary?"
     )
     payload = ConfirmQuoteResult(
         trip_code=trip.trip_code,

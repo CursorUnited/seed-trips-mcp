@@ -122,3 +122,21 @@ def normalize_party_member(
         "dob": dob,
         "linked_adult_idx": linked_adult_idx,
     }
+
+
+def validate_infant_dob(dob_str: str, travel_date: date) -> None:
+    """Validate that an infant is 7 days to under 2 years old on travel_date."""
+    dob_date = date.fromisoformat(dob_str)
+    age_days = (travel_date - dob_date).days
+    if age_days < 7:
+        raise ValidationError("Infant must be at least 7 days old on the travel date.")
+    try:
+        second_birthday = dob_date.replace(year=dob_date.year + 2)
+    except ValueError:
+        # Handle Feb 29 leap-day births cleanly.
+        second_birthday = date(dob_date.year + 2, 2, 28)
+    if travel_date >= second_birthday:
+        raise ValidationError(
+            "Infant must be under 2 years old on the travel date; "
+            "use pax_type='child' for ages 2 to 11."
+        )
